@@ -1,0 +1,12 @@
+# Full dev setup in one command. Run it from the repo root, inside your venv:
+#   pip install -r requirements.txt
+#
+# PyTorch must be a CUDA 12.8+ build to run on RTX 50-series GPUs (Blackwell, sm_120).
+# The "+cu128" build lives on PyTorch's own package index, so add it as an extra index.
+# This is the exact build used for the numbers in DEVLOG.md.
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.11.0+cu128
+
+# This project itself, installed in editable mode, plus the dev tools listed
+# under [project.optional-dependencies] in pyproject.toml.
+-e .[dev]
