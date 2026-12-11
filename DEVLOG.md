@@ -16,17 +16,16 @@
 - I will use 325 GB/s as the real memory speed limit in this project.
 
 **Matmul** (`bench/matmul.py`)
-
 - 8192 x 8192 bf16, 20 timed matmuls after 10 warm-up
-- 3 runs: 32.4, 30.8, 31.2 TFLOPS (about 48-50 ms per matmul)
-- Typical: about 31 TFLOPS
-- I will use 31 TFLOPS as the real compute speed limit in this project.
+- 3 runs: 34.3, 34.2, 34.8 TFLOPS (about 32 ms per matmul)
+- Typical: about 34 TFLOPS
+- I will use 34 TFLOPS as the real compute speed limit in this project.
+- An earlier set of runs gave about 31 TFLOPS (30.8 to 32.4). That was probably a slower power state or heat, so I use the faster, steady set.
 
 **Ridge point** (compute limit / memory limit)
-
-- 31e12 FLOPs/s / 325e9 bytes/s = about 95 FLOPs per byte
-- If a step does fewer than about 95 FLOPs for every byte it reads, it is memory-bound (waits on memory).
-- If it does more, it is compute-boun
+- 34e12 FLOPs/s / 325e9 bytes/s = about 105 FLOPs per byte
+- If a step does fewer than about 105 FLOPs for every byte it reads, it is memory-bound (waits on memory).
+- If it does more, it is compute-bound.
 
 **Notes**
 

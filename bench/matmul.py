@@ -1,7 +1,7 @@
 import torch
 
 
-N = 9182
+N = 8192
 N_WARMUP = 10
 N_ITERS = 20
 
