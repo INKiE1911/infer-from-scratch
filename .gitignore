@@ -3,3 +3,4 @@ __pycache__/
 *.pyc
 *.safetensors
 .pytest_cache/
+*.egg-info/
