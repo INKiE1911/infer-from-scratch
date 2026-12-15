@@ -4,3 +4,4 @@ __pycache__/
 *.safetensors
 .pytest_cache/
 *.egg-info/
+docs/learning/
