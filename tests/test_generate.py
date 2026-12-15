@@ -20,6 +20,11 @@ def test_tiny_greedy_matches_hf(tiny, tiny_hf):
     assert ours == theirs[0, len(prompt):].tolist()
 
 
+def test_empty_prompt_raises(tiny):
+    with pytest.raises(ValueError, match="empty"):
+        greedy_generate(tiny, [], 5, stop_ids=set())
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("prompt", [
     "The capital of France is",

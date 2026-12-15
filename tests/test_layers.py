@@ -1,8 +1,32 @@
+import pytest
 import torch
 import torch.nn.functional as F
 
-from engine.layers import RMSNorm, apply_rope, rope_cos_sin
+from engine.layers import RMSNorm, apply_rope, attend, rope_cos_sin
 from tests.conftest import DEVICE
+
+
+def naive_attention(q, k, v):
+    """Attention written out step by step (the reference). q [Hq, Tq, d]; k, v [Hkv, Tk, d].
+    The queries are the last Tq of the Tk positions."""
+    Hq, Tq, d = q.shape
+    Hkv, Tk, _ = k.shape
+    k = k.repeat_interleave(Hq // Hkv, dim=0)  # query head h uses KV head h // n_rep
+    v = v.repeat_interleave(Hq // Hkv, dim=0)
+    scores = q.float() @ k.float().transpose(1, 2) / d**0.5  # [Hq, Tq, Tk]
+    q_pos = torch.arange(Tk - Tq, Tk, device=q.device)  # absolute positions of the queries
+    k_pos = torch.arange(Tk, device=q.device)
+    scores = scores.masked_fill(k_pos[None, :] > q_pos[:, None], float("-inf"))  # key j visible only if j <= i
+    return (torch.softmax(scores, dim=-1) @ v.float()).to(q.dtype)
+
+
+# (Tq, Tk): prefill of 1 and 11 tokens, decode (1 new token after 8 cached), a 4-token chunk after 5 cached
+@pytest.mark.parametrize("Tq, Tk", [(1, 1), (11, 11), (1, 9), (4, 9)])
+def test_attend_matches_hand_written(Tq, Tk):
+    torch.manual_seed(0)
+    q = torch.randn(4, Tq, 32, device=DEVICE)
+    k, v = torch.randn(2, Tk, 32, device=DEVICE), torch.randn(2, Tk, 32, device=DEVICE)
+    torch.testing.assert_close(attend(q, k, v), naive_attention(q, k, v), atol=1e-5, rtol=1e-5)
 
 
 def test_rmsnorm_worked_example():

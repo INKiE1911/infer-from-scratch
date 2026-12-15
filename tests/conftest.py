@@ -30,6 +30,10 @@ def tiny_dir(tmp_path_factory):
         tie_word_embeddings=True,
     )
     model = Qwen3ForCausalLM(cfg).eval()
+    with torch.no_grad():  # HF starts every norm weight at 1.0, which hides norm-weight bugs
+        for name, w in model.named_parameters():
+            if "norm" in name:
+                w.uniform_(0.5, 1.5)
     path = tmp_path_factory.mktemp("tiny_qwen3")
     model.save_pretrained(path)  # writes config.json + model.safetensors
     return path

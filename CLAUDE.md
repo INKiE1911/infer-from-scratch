@@ -9,7 +9,7 @@ The full plan, every step's spec and the coaching rules are in `docs/infer-from-
 - **The user writes all engine code** (`engine/`). Claude gives the idea, the spec, the tests, the common bugs and code reviews (playbook A3–A5). When the user is stuck, climb the hint ladder one rung at a time.
 - Claude may write non-engine helpers when asked: tests and `conftest.py`, bench scripts, config files, docs.
 - Write in simple, plain English and show the arithmetic step by step (playbook A2).
-- Override only when the user says so explicitly for that request. (Once, on 2026-12-15, Claude wrote the Phase 1 engine at the user's request. That doesn't carry over to later steps.)
+- Override only when the user says so explicitly for that request. (On 2026-12-15, Claude wrote the Phase 1 engine and then the review fixes at the user's request. That doesn't carry over to later steps.)
 
 ## Hard rules
 
@@ -32,11 +32,11 @@ python bench/matmul.py              # 34 bf16 TFLOPS measured
 ## Layout
 
 - `engine/config.py`: `ModelConfig.from_json`. Handles a top-level `rope_theta` (official file) and `rope_parameters` (transformers 5.x saves).
-- `engine/weights.py`: `list_tensors` and `load_state` (safetensors, loaded straight onto the device).
-- `engine/layers.py`: `RMSNorm`, `rope_cos_sin`/`apply_rope` (pairs j with j+head_dim/2), `Attention` (QK-norm → RoPE → SDPA causal with GQA), and the SwiGLU `MLP`.
-- `engine/model.py`: `DecoderLayer` and `Qwen3Model`. Module names match the checkpoint minus `model.`. The tied lm_head means the file's duplicate `lm_head.weight` is dropped.
+- `engine/weights.py`: `list_tensors` (header only) and `load_state` (safetensors, loaded straight onto the device; `skip` names are never read).
+- `engine/layers.py`: `RMSNorm`, `rope_cos_sin`/`apply_rope` (pairs j with j+head_dim/2), `attend` (SDPA with GQA on 4-D tensors; the queries are the last Tq of the Tk positions, so it is also right for decode and chunks), `Attention` (QK-norm → RoPE → `attend`), and the SwiGLU `MLP`.
+- `engine/model.py`: `DecoderLayer` and `Qwen3Model`. Module names match the checkpoint minus `model.`. The tied lm_head means the file's duplicate `lm_head.weight` is never read.
 - `engine/generate.py`: `greedy_generate`. No KV cache yet (O(n²)), and it returns the new ids only.
-- `tests/conftest.py`: the `tiny_dir`/`tiny_hf`/`tiny` and `hf`/`real`/`tok` fixtures. `@pytest.mark.slow` marks real-model tests, which are skipped when the model is missing.
+- `tests/conftest.py`: the `tiny_dir`/`tiny_hf`/`tiny` and `hf`/`real`/`tok` fixtures. The tiny model gets random norm weights (HF starts them at 1.0, which hides norm bugs). `@pytest.mark.slow` marks real-model tests, which are skipped when the model is missing.
 - `bench/`: GPU benchmarks. Results go in `bench/results/*.json` (playbook C6).
 
 ## Conventions

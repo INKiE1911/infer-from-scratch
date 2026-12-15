@@ -25,7 +25,8 @@ class Qwen3Model(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         # shortcut: lm_head is always tied to embed_tokens; add an lm_head Linear for untied models (Qwen3-8B+).
-        assert cfg.tie_word_embeddings, "only tied lm_head is supported"
+        if not cfg.tie_word_embeddings:
+            raise NotImplementedError("only a tied lm_head is supported (tie_word_embeddings must be true)")
         self.cfg = cfg
         self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
         self.layers = nn.ModuleList(DecoderLayer(cfg) for _ in range(cfg.num_layers))
@@ -49,10 +50,9 @@ class Qwen3Model(nn.Module):
         with torch.device(device):
             model = cls(cfg)
         model.to(dtype).requires_grad_(False).eval()
-        state = load_state(f"{path}/model.safetensors", device, dtype)
         # The 1.5 GB puzzle: the real file also stores lm_head.weight, an exact copy of
-        # embed_tokens (0.31 GB). The lm_head is tied, so we drop the copy.
-        state.pop("lm_head.weight", None)
+        # embed_tokens (0.31 GB in bf16). The lm_head is tied, so we never read the copy.
+        state = load_state(f"{path}/model.safetensors", device, dtype, skip={"lm_head.weight"})
         # strict=True raises on missing/unexpected names and on any shape mismatch.
         model.load_state_dict({k.removeprefix("model."): v for k, v in state.items()}, strict=True)
         return model

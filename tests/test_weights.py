@@ -1,8 +1,19 @@
 import pytest
 import torch
 
+from engine.config import ModelConfig
 from engine.weights import list_tensors, load_state
 from tests.conftest import DEVICE, REAL_PATH
+
+
+def test_tiny_file_listing_and_skip(tiny_dir):
+    cfg = ModelConfig.from_json(tiny_dir / "config.json")
+    path = tiny_dir / "model.safetensors"
+    tensors = list_tensors(path)
+    assert len(tensors) == 11 * cfg.num_layers + 2  # transformers 5.x doesn't save the tied lm_head
+    assert tensors["model.norm.weight"] == ((cfg.hidden_size,), torch.float32)
+    state = load_state(path, DEVICE, torch.float32, skip={"model.norm.weight"})
+    assert "model.norm.weight" not in state and len(state) == len(tensors) - 1
 
 
 def _assert_params_equal(ours, hf):

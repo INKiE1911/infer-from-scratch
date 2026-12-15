@@ -1,6 +1,7 @@
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.nn.attention.bias import causal_lower_right
 
 from engine.config import ModelConfig
 
@@ -33,6 +34,24 @@ def apply_rope(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
     return x * cos + torch.cat([-x2, x1], dim=-1) * sin
 
 
+def attend(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+    """Causal attention with GQA. q [Hq, Tq, d]; k, v [Hkv, Tk, d] -> [Hq, Tq, d].
+
+    The Tq queries are the last Tq of the Tk positions, so query i may see key j only if j <= i.
+    enable_gqa: query head h uses KV head h // n_rep (the repeat_interleave order).
+    """
+    Tq, Tk = q.shape[1], k.shape[1]
+    q, k, v = q[None], k[None], v[None]  # SDPA's fused kernels need 4-D [batch, heads, T, d]
+    if Tq == Tk:  # prefill: the usual causal mask
+        out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+    elif Tq == 1:  # decode: every key is in the past, so nothing is masked
+        out = F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
+    else:  # new tokens after cached ones: is_causal=True would line up query 0 with key 0 (wrong),
+        # so line up the last query with the last key instead
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=causal_lower_right(Tq, Tk), enable_gqa=True)
+    return out[0]
+
+
 class Attention(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
@@ -51,10 +70,7 @@ class Attention(nn.Module):
         k = self.k_norm(self.k_proj(x).view(T, -1, self.head_dim))
         v = self.v_proj(x).view(T, -1, self.head_dim)
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
-        # heads first; enable_gqa maps query head h to KV head h // n_rep (repeat_interleave order)
-        out = F.scaled_dot_product_attention(
-            q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1), is_causal=True, enable_gqa=True
-        )
+        out = attend(q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1))  # heads first
         return self.o_proj(out.transpose(0, 1).reshape(T, -1))
 
 
