@@ -27,6 +27,7 @@ pytest -m "not slow"                # tiny random model, seconds
 pytest                              # + real Qwen3-0.6B on the GPU (~1 min), needs ~/models/Qwen3-0.6B
 python bench/bandwidth.py           # 325 GB/s measured
 python bench/matmul.py              # 34 bf16 TFLOPS measured
+python scripts/demo.py --chat "Explain RoPE in one sentence." --compare-hf   # try it; checks tokens vs HF
 ```
 
 ## Layout
@@ -37,6 +38,7 @@ python bench/matmul.py              # 34 bf16 TFLOPS measured
 - `engine/model.py`: `DecoderLayer` and `Qwen3Model`. Module names match the checkpoint minus `model.`. The tied lm_head means the file's duplicate `lm_head.weight` is never read.
 - `engine/generate.py`: `greedy_generate`. No KV cache yet (O(n²)), and it returns the new ids only.
 - `tests/conftest.py`: the `tiny_dir`/`tiny_hf`/`tiny` and `hf`/`real`/`tok` fixtures. The tiny model gets random norm weights (HF starts them at 1.0, which hides norm bugs). `@pytest.mark.slow` marks real-model tests, which are skipped when the model is missing.
+- `scripts/demo.py`: command-line demo (plain or `--chat` prompt, rough tokens/s, `--compare-hf`). Uses `tokenizers` directly; the chat format is a fixed string until Phase 2.
 - `bench/`: GPU benchmarks. Results go in `bench/results/*.json` (playbook C6).
 
 ## Conventions
