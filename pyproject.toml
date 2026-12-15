@@ -34,3 +34,4 @@ include = ["engine*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = ["slow: needs the real model and the GPU"]

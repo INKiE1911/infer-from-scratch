@@ -1,18 +1,17 @@
 import torch
 
+
 @torch.inference_mode()
-def greedy_generate(model, prompt_ids: list[int], max_new_tokens: int, stop_ids: set[int]) ->list[int]:
-    device = next(model.parameters()).device
-    input_ids = torch.tensor(prompt_ids, device=device).unsqueeze(0)
-    positions = torch.arange(len(prompt_ids), device=device).unsqueeze(0)
-
+def greedy_generate(model, prompt_ids: list[int], max_new_tokens: int, stop_ids: set[int]) -> list[int]:
+    """Returns the new ids only (including the stop token, like HF). No KV cache: each step reruns the whole prefix."""
+    device = model.embed_tokens.weight.device
+    ids = list(prompt_ids)
+    new: list[int] = []
     for _ in range(max_new_tokens):
-        logits = model(input_ids, positions)
-        next_token_id = torch.argmax(logits[:, -1, :], dim=-1).item()
-        input_ids = torch.cat([input_ids, torch.tensor([[next_token_id]], device=device)], dim=1)
-        positions = torch.cat([positions, torch.tensor([[positions[0, -1] + 1]], device=device)], dim=1)
-
-        if next_token_id in stop_ids:
+        logits = model(torch.tensor(ids, device=device), torch.arange(len(ids), device=device))
+        tok = int(logits[-1].argmax())
+        new.append(tok)
+        ids.append(tok)
+        if tok in stop_ids:
             break
-
-    return input_ids.squeeze(0).tolist()
+    return new

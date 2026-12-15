@@ -1,65 +1,69 @@
-import torch 
+import torch
+import torch.nn.functional as F
 from torch import Tensor, nn
 
-from engine import config
 from engine.config import ModelConfig
 
 
 class RMSNorm(nn.Module):
-    def __init__(self, dim: int, eps: float = 1e-8):
+    def __init__(self, dim: int, eps: float):
         super().__init__()
         self.eps = eps
-        self.scale = nn.Parameter(torch.ones(dim)) #returns a learnable parameter scale of shape (dim,) initialized to ones, which will be used to scale the normalized input in the forward pass.
+        self.weight = nn.Parameter(torch.ones(dim))
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        norm_x = x.norm(dim=-1, keepdim=True)
-        return (x / (norm_x + self.eps)) * self.scale #returns the normalized input x scaled by the learnable parameter scale, where the normalization is done using the RMS (Root Mean Square) of x along the last dimension, with a small epsilon added for numerical stability.
-    
-def rope_cos_sin(head_dim: int, theta: float, max_positions: int, device) -> tuple[Tensor,Tensor]:
-    inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, device=device).float() / head_dim))
-    t = torch.arange(max_positions, device=device).type_as(inv_freq)
-    freqs = torch.einsum("i,j->ij", t, inv_freq)
-    return freqs.cos(), freqs.sin() #returns cos and sin of the frequencies for rotary positional embeddings each of shape (max_positions, head_dim // 2) 
+    def forward(self, x: Tensor) -> Tensor:
+        # Statistics in fp32, cast back, then scale: the same order as HF, so bf16 matches too.
+        xf = x.float()
+        xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
+        return self.weight * xf.to(x.dtype)
+
+
+def rope_cos_sin(head_dim: int, theta: float, max_positions: int, device) -> tuple[Tensor, Tensor]:
+    """cos, sin tables, each [max_positions, head_dim], fp32."""
+    inv_freq = 1.0 / theta ** (torch.arange(0, head_dim, 2, device=device, dtype=torch.float32) / head_dim)
+    angles = torch.outer(torch.arange(max_positions, device=device, dtype=torch.float32), inv_freq)
+    angles = torch.cat([angles, angles], dim=-1)  # dim j pairs with j + head_dim/2
+    return angles.cos(), angles.sin()
+
 
 def apply_rope(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
-    x1, x2 = x[..., ::2], x[..., 1::2]
-    return torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1).flatten(-2) #returns the input tensor x with rotary positional embeddings applied, where the cosine and sine values are used to rotate the even and odd dimensions of x respectively. The output tensor has the same shape as the input tensor x. 
+    """x [T, heads, head_dim]; cos, sin [T, head_dim] already picked by position."""
+    cos, sin = cos[:, None].to(x.dtype), sin[:, None].to(x.dtype)
+    x1, x2 = x.chunk(2, dim=-1)
+    return x * cos + torch.cat([-x2, x1], dim=-1) * sin
+
 
 class Attention(nn.Module):
-    def __init__(self, config):
+    def __init__(self, cfg: ModelConfig):
         super().__init__()
-        self.config = config
-        self.head_dim = config.head_dim
-        self.num_heads = config.num_heads
-        self.num_kv_heads = config.num_kv_heads
-        self.q_proj = nn.Linear(config.hidden_size, self.head_dim * self.num_heads, bias=False)
-        self.k_proj = nn.Linear(config.hidden_size, self.head_dim * self.num_kv_heads, bias=False)
-        self.v_proj = nn.Linear(config.hidden_size, self.head_dim * self.num_kv_heads, bias=False)
-        self.o_proj = nn.Linear(self.head_dim * self.num_heads, config.hidden_size, bias=False)
-        self.cos, self.sin = rope_cos_sin(self.head_dim, self.config.rope_theta, self.config.max_positions, self.config.device)
-    
+        self.head_dim = cfg.head_dim
+        self.q_proj = nn.Linear(cfg.hidden_size, cfg.q_size, bias=False)
+        self.k_proj = nn.Linear(cfg.hidden_size, cfg.kv_size, bias=False)
+        self.v_proj = nn.Linear(cfg.hidden_size, cfg.kv_size, bias=False)
+        self.o_proj = nn.Linear(cfg.q_size, cfg.hidden_size, bias=False)
+        self.q_norm = RMSNorm(cfg.head_dim, cfg.rms_norm_eps)
+        self.k_norm = RMSNorm(cfg.head_dim, cfg.rms_norm_eps)
+
     def forward(self, x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
-        batch_size, seq_len, _ = x.size()
-        q = self.q_proj(x).view(batch_size, seq_len, self.num_heads, self.head_dim)
-        k = self.k_proj(x).view(batch_size, seq_len, self.num_kv_heads, self.head_dim)
-        v = self.v_proj(x).view(batch_size, seq_len, self.num_kv_heads, self.head_dim)
+        """x [T, d] -> [T, d]"""
+        T = x.shape[0]
+        q = self.q_norm(self.q_proj(x).view(T, -1, self.head_dim))  # QK-norm comes before RoPE
+        k = self.k_norm(self.k_proj(x).view(T, -1, self.head_dim))
+        v = self.v_proj(x).view(T, -1, self.head_dim)
+        q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        # heads first; enable_gqa maps query head h to KV head h // n_rep (repeat_interleave order)
+        out = F.scaled_dot_product_attention(
+            q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1), is_causal=True, enable_gqa=True
+        )
+        return self.o_proj(out.transpose(0, 1).reshape(T, -1))
 
-        q = apply_rope(q, cos[:seq_len], sin[:seq_len])
-        k = apply_rope(k, cos[:seq_len], sin[:seq_len])
-
-        attn_weights = torch.einsum("bshd,bshd->bhs", q, k) / (self.head_dim ** 0.5)
-        attn_weights = torch.softmax(attn_weights, dim=-1)
-
-        attn_output = torch.einsum("bhs,bshd->bshd", attn_weights, v)
-        attn_output = attn_output.contiguous().view(batch_size, seq_len, -1)
-        return self.o_proj(attn_output)
 
 class MLP(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
-        self.fc1 = nn.Linear(cfg.hidden_size, cfg.intermediate_size)
-        self.fc2 = nn.Linear(cfg.intermediate_size, cfg.hidden_size)
-        self.activation = nn.GELU()
+        self.gate_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
+        self.up_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
+        self.down_proj = nn.Linear(cfg.intermediate_size, cfg.hidden_size, bias=False)
 
     def forward(self, x: Tensor) -> Tensor:
-        return self.fc2(self.activation(self.fc1(x)))
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))

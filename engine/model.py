@@ -1,47 +1,58 @@
-from dataclasses import dataclass
 import torch
-import torch.nn as nn
-from torch import Tensor
+import torch.nn.functional as F
+from torch import Tensor, nn
+
 from engine.config import ModelConfig
-from engine.layers import Attention, MLP, rope_cos_sin, apply_rope
+from engine.layers import MLP, Attention, RMSNorm, rope_cos_sin
+from engine.weights import load_state
 
 
-class DecodeLayer(nn.Module):
-    def __init__(self, config: ModelConfig):
+class DecoderLayer(nn.Module):
+    def __init__(self, cfg: ModelConfig):
         super().__init__()
-        self.Attention = Attention(config)
-        self.mlp = MLP(config)
+        self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.self_attn = Attention(cfg)
+        self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.mlp = MLP(cfg)
 
-    def forward(self, x: Tensor, cos: Tensor, sin: Tensor) -> torch.Tensor:
-        attn_output = self.Attention(x, cos, sin)
-        mlp_output = self.mlp(attn_output)
-        return mlp_output
-    
+    def forward(self, x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
+        x = x + self.self_attn(self.input_layernorm(x), cos, sin)
+        return x + self.mlp(self.post_attention_layernorm(x))
+
+
 class Qwen3Model(nn.Module):
-    def __init__(self, config: ModelConfig):
+    # Module names match the checkpoint (minus the "model." prefix), so loading is a plain load_state_dict.
+    def __init__(self, cfg: ModelConfig):
         super().__init__()
-        self.config = config
-        self.embedding = nn.Embedding(config.vocab_size, config.hidden_size)
-        self.layers = nn.ModuleList([DecodeLayer(config) for _ in range(config.num_layers)])
-        self.norm = nn.LayerNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.output_layer = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        # shortcut: lm_head is always tied to embed_tokens; add an lm_head Linear for untied models (Qwen3-8B+).
+        assert cfg.tie_word_embeddings, "only tied lm_head is supported"
+        self.cfg = cfg
+        self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
+        self.layers = nn.ModuleList(DecoderLayer(cfg) for _ in range(cfg.num_layers))
+        self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        # Plain attributes, not buffers, so model.to(bf16) can't round the tables; build the model on its device.
+        self.cos, self.sin = rope_cos_sin(
+            cfg.head_dim, cfg.rope_theta, cfg.max_position_embeddings, self.embed_tokens.weight.device
+        )
 
     def forward(self, input_ids: Tensor, positions: Tensor) -> Tensor:
-        x = self.embedding(input_ids)
-        cos, sin = rope_cos_sin(self.config.head_dim, self.config.rope_theta, int(self.config.max_position_embeddings), input_ids.device)
-        
+        """input_ids, positions [T] -> logits [T, vocab]"""
+        x = self.embed_tokens(input_ids)
+        cos, sin = self.cos[positions], self.sin[positions]
         for layer in self.layers:
             x = layer(x, cos, sin)
-        
-        x = self.norm(x)
-        logits = self.output_layer(x)
-        return logits
-    
+        return F.linear(self.norm(x), self.embed_tokens.weight)  # tied lm_head
+
     @classmethod
-    def from_pretrained(cls, path, device="cuda", dtype=torch.float32) -> "Qwen3Model": 
-        config = ModelConfig.from_json(f"{path}/config.json")
-        model = cls(config).to(device=device, dtype=dtype)
-        state_dict = torch.load(f"{path}/pytorch_model.bin", map_location=device)
-        model.load_state_dict(state_dict)
+    def from_pretrained(cls, path, device="cuda", dtype=torch.float32) -> "Qwen3Model":
+        cfg = ModelConfig.from_json(f"{path}/config.json")
+        with torch.device(device):
+            model = cls(cfg)
+        model.to(dtype).requires_grad_(False).eval()
+        state = load_state(f"{path}/model.safetensors", device, dtype)
+        # The 1.5 GB puzzle: the real file also stores lm_head.weight, an exact copy of
+        # embed_tokens (0.31 GB). The lm_head is tied, so we drop the copy.
+        state.pop("lm_head.weight", None)
+        # strict=True raises on missing/unexpected names and on any shape mismatch.
+        model.load_state_dict({k.removeprefix("model."): v for k, v in state.items()}, strict=True)
         return model
-    
